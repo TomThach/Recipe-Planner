@@ -1,0 +1,9 @@
+#enviroment files
+.env
+venv/
+
+#caches
+__pycache__/
+
+#ide
+.vscode/
