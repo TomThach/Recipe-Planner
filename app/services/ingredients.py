@@ -1,56 +1,78 @@
-CREATE TABLE IF NOT EXISTS users (
-  id            INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  email         VARCHAR(255) NOT NULL UNIQUE,
-  username      VARCHAR(50)  NOT NULL UNIQUE,
-  password_hash VARCHAR(255) NOT NULL,
-  role          ENUM('user', 'admin') NOT NULL DEFAULT 'user',
-  created_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-) ENGINE=InnoDB;
+"""SQL for the shared ingredient catalogue."""
 
-CREATE TABLE IF NOT EXISTS ingredients (
-  id   INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  name VARCHAR(100) NOT NULL UNIQUE,
-  unit VARCHAR(20)  NOT NULL            -- one unit per ingredient (g, ml, pcs): no conversions
-) ENGINE=InnoDB;
+from mysql.connector import IntegrityError
 
-CREATE TABLE IF NOT EXISTS recipes (
-  id           INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  owner_id     INT UNSIGNED NOT NULL,
-  title        VARCHAR(150) NOT NULL,
-  instructions TEXT,
-  is_public    BOOLEAN NOT NULL DEFAULT FALSE,
-  created_at   TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (owner_id) REFERENCES users (id) ON DELETE CASCADE,
-  INDEX idx_recipes_public_title (is_public, title)   -- browsing public recipes by title
-) ENGINE=InnoDB;
+from ..errors import Conflict
+from .common import DUPLICATE_ENTRY, ROW_IS_REFERENCED, cursor, escape_like, offset, transaction
 
--- Which ingredients a recipe needs, and how much (many-to-many between recipes and ingredients).
-CREATE TABLE IF NOT EXISTS recipe_ingredients (
-  recipe_id     INT UNSIGNED NOT NULL,
-  ingredient_id INT UNSIGNED NOT NULL,
-  quantity      DECIMAL(10,2) NOT NULL CHECK (quantity > 0),
-  PRIMARY KEY (recipe_id, ingredient_id),
-  FOREIGN KEY (recipe_id)     REFERENCES recipes (id) ON DELETE CASCADE,
-  FOREIGN KEY (ingredient_id) REFERENCES ingredients (id)
-) ENGINE=InnoDB;
+EDITABLE = {"name", "unit"}
 
--- What each user has on hand. The CHECK keeps the pantry from ever going negative.
-CREATE TABLE IF NOT EXISTS pantry_items (
-  user_id       INT UNSIGNED NOT NULL,
-  ingredient_id INT UNSIGNED NOT NULL,
-  quantity      DECIMAL(10,2) NOT NULL DEFAULT 0 CHECK (quantity >= 0),
-  PRIMARY KEY (user_id, ingredient_id),
-  FOREIGN KEY (user_id)       REFERENCES users (id) ON DELETE CASCADE,
-  FOREIGN KEY (ingredient_id) REFERENCES ingredients (id)
-) ENGINE=InnoDB;
 
--- History of cooked meals. Deleting a recipe keeps the log row (recipe_id becomes NULL).
-CREATE TABLE IF NOT EXISTS meal_logs (
-  id        INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-  user_id   INT UNSIGNED NOT NULL,
-  recipe_id INT UNSIGNED NULL,
-  logged_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  FOREIGN KEY (user_id)   REFERENCES users (id)   ON DELETE CASCADE,
-  FOREIGN KEY (recipe_id) REFERENCES recipes (id) ON DELETE SET NULL,
-  INDEX idx_meal_logs_user_time (user_id, logged_at)   -- a user's history, newest first
-) ENGINE=InnoDB;
+def list_ingredients(db, page, per_page, q=None):
+    where, params = ("WHERE name LIKE %s", [f"%{escape_like(q)}%"]) if q else ("", [])
+    with cursor(db, dictionary=True) as cur:
+        cur.execute(f"SELECT COUNT(*) AS n FROM ingredients {where}", params)
+        total = cur.fetchone()["n"]
+        cur.execute(
+            f"SELECT id, name, unit FROM ingredients {where} ORDER BY name LIMIT %s OFFSET %s",
+            (*params, per_page, offset(page, per_page)),
+        )
+        return cur.fetchall(), total
+
+
+def get_ingredient(db, ingredient_id):
+    with cursor(db, dictionary=True) as cur:
+        cur.execute("SELECT id, name, unit FROM ingredients WHERE id = %s", (ingredient_id,))
+        return cur.fetchone()
+
+
+def existing_ids(db, ids):
+    """The subset of these ingredient ids that exist."""
+    ids = list(ids)
+    if not ids:
+        return set()
+    placeholders = ", ".join(["%s"] * len(ids))
+    with cursor(db) as cur:
+        cur.execute(f"SELECT id FROM ingredients WHERE id IN ({placeholders})", ids)
+        return {row[0] for row in cur.fetchall()}
+
+
+def _duplicate_name(error, name):
+    if error.errno != DUPLICATE_ENTRY:
+        return error
+    return Conflict(f"An ingredient named '{name}' already exists.", code="already_exists", details={"name": "Already exists."})
+
+
+def create_ingredient(db, name, unit):
+    """Insert an ingredient and return its id. Raises Conflict if the name already exists."""
+    try:
+        with transaction(db), cursor(db) as cur:
+            cur.execute("INSERT INTO ingredients (name, unit) VALUES (%s, %s)", (name, unit))
+            return cur.lastrowid
+    except IntegrityError as error:
+        raise _duplicate_name(error, name)
+
+
+def update_ingredient(db, ingredient_id, changes):
+    if not changes or set(changes) - EDITABLE:
+        raise ValueError("changes must name one or more editable columns")
+    assignments = ", ".join(f"{column} = %s" for column in changes)  # names come from EDITABLE
+    try:
+        with transaction(db), cursor(db) as cur:
+            cur.execute(f"UPDATE ingredients SET {assignments} WHERE id = %s", (*changes.values(), ingredient_id))
+    except IntegrityError as error:
+        raise _duplicate_name(error, changes.get("name", ""))
+
+
+def delete_ingredient(db, ingredient_id):
+    """Delete an ingredient. Raises Conflict if a recipe or pantry still uses it."""
+    try:
+        with transaction(db), cursor(db) as cur:
+            cur.execute("DELETE FROM ingredients WHERE id = %s", (ingredient_id,))
+    except IntegrityError as error:
+        if error.errno == ROW_IS_REFERENCED:
+            raise Conflict(
+                "This ingredient is used by a recipe or a pantry, so it can't be deleted.",
+                code="ingredient_in_use",
+            )
+        raise
