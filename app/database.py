@@ -18,15 +18,17 @@ def get_db():
 
 # Create a token lasting for 60 minutes, tied to the user's id and role.
 def create_token(user_id, role):
-    payload = {"user_id": user_id, "role": role, "expires": datetime.now(timezone.utc) + timedelta(hours=1)}
-    token = jwt.encode(payload, os.getenv("JWT_SECRET", algorithm = "HS256"))
-    return token
+    payload = {
+        "sub": str(user_id),
+        "role": role,
+        "exp": datetime.now(timezone.utc) + timedelta(hours=1),
+    }
+    return jwt.encode(payload, os.getenv("JWT_SECRET"), algorithm="HS256")
+
 
 # Verify the user's token, returning None if the token is invalid or has expired.
 def verify_token(token):
     try:
-        payload = jwt.decode(payload, os.getenv("JWT_SECRET", algorithm = "HS256"))
-    except jwt.ExpiredSignatureError:
-        return None
+        return jwt.decode(token, os.getenv("JWT_SECRET"), algorithms=["HS256"])
     except jwt.InvalidTokenError:
         return None
