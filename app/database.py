@@ -19,7 +19,7 @@ def get_db():
 # Create a token lasting for 60 minutes, tied to the user's id and role.
 def create_token(user_id, role):
     payload = {
-        "sub": str(user_id),
+        "user_id": str(user_id),
         "role": role,
         "exp": datetime.now(timezone.utc) + timedelta(hours=1),
     }
