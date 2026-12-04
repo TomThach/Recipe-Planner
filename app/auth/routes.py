@@ -1,11 +1,10 @@
 from flask import Blueprint, jsonify, request
+from werkzeug.security import generate_password_hash
+
+from app.database import get_db
 
 auth_bp = Blueprint("auth", __name__)
 
-
-@auth_bp.get("/ping")
-def ping():
-    return jsonify(message="auth works")
 
 @auth_bp.post("/register")
 def register():
@@ -21,4 +20,15 @@ def register():
     if len(password) < 8:
         return jsonify({"error": "password must be at least 8 characters."}), 400
 
-    return jsonify({"ok": True}), 200
+
+
+
+
+
+@auth_bp.post("/login")
+def login():
+    data = request.get_json(silent=True) or {}
+    email = (data.get("email") or "").strip().lower()
+    password = data.get("password") or ""
+    if not email or not password:
+        return jsonify({"error": "email and password are required."}), 400
